@@ -233,6 +233,12 @@ h2 .cat svg { width: 20px; height: 20px; }
 .toast:not([hidden]) { display: flex; align-items: center; gap: 14px; }
 .toast-act { border: 0; background: none; color: var(--water-deep); font: inherit; font-weight: 700; padding: 6px 2px; margin: -6px 0; cursor: pointer; }
 .done-t { color: var(--ok); }
+.toast.ask:not([hidden]) { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; width: min(420px, calc(100% - 32px)); padding: 14px 14px 12px 16px; }
+.ask-q { grid-column: 1; font-weight: 600; }
+.ask-x { grid-column: 2; grid-row: 1; width: 28px; height: 28px; }
+.ask-chips { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
+.ask-chips .toggle { min-height: 34px; padding: 6px 12px; font-size: 14px; background: var(--water-soft); color: var(--water-deep); font-weight: 600; }
+.toast.ask .toast-act { grid-column: 1 / -1; justify-self: start; margin: 0; padding: 2px 0; }
 .row .btn.small { flex: none; }
 /* species picker */
 .sp-pick { position: relative; }
@@ -309,7 +315,7 @@ function catChip(p) {
   return `<span class="chip flag">${p.catReach === "yes" ? "toxic, cats can reach" : "toxic: out of cats' reach?"}</span>`;
 }
 const catRisk = (p) => !!p.care?.toxic && p.catReach !== "no";
-function inSeason(p) { if (p.feedYearRound) return true; const m = new Date().getMonth() + 1; return m >= 3 && m <= 9; }
+function inSeason(p) { if (p.feedYearRound !== false) return true; const m = new Date().getMonth() + 1; return m >= 3 && m <= 9; }
 // ---- Smart watering: days-until-dry worked out from the kind of plant and its setup, then tuned by check-ins. ----
 // Starting values are estimates (only the light factor rests on a measured study), which is why
 // trusted intervals calibrate the result and check-ins keep correcting it.
@@ -389,6 +395,11 @@ function waterParts(p, on) {
   return { group, guessed, base: G.days, parts, missing, raw: parts.reduce((a, x) => a * x.f, G.days) };
 }
 const isSmart = (p) => p.sched === "smart";
+// Feeding goes with every watering unless the plant takes none, rests in winter, or is paused; the owner untoggles a skip.
+const feedsNow = (p) => (p.care?.feed || "standard") !== "none" && inSeason(p) && !(p.noFeedUntil && p.noFeedUntil > today());
+// The fertilizer most of the home's plants use, as the default for a new plant.
+const usualFood = () => { const n = {}; for (const q of S.plants) if (q.feedWith) n[q.feedWith] = (n[q.feedWith] || 0) + 1; return Object.keys(n).sort((a, b) => n[b] - n[a])[0] || ""; };
+const foodOf = (p, fed) => fed && p.feedWith ? { food: p.feedWith } : {};
 // Smart plan for one plant. Trusted intervals are the answer key: the sum is scaled to agree with them,
 // using look-alikes (same kind, medium and pot size band) when there are any, otherwise all of them.
 function smartPlan(p) {
@@ -505,7 +516,50 @@ async function logAct(p, entry, upd, msg) {
   for (const k of Object.keys(upd)) if (UNDO_KEYS.includes(k)) prev[k] = p[k] ?? null;
   const ok = await write(() => plantRef(p.id).update({ ...upd, log: withLog(p, { ...entry, at, prev }) }));
   if (ok) toast(msg, { label: "Undo", run: () => undoEntry(p.id, at) });
-  return ok;
+  return ok && at;
+}
+// Off-schedule waterings: ask why, so a thirsty plant teaches the schedule and a trip or a handy moment doesn't.
+// The next date always counts from the day it was actually watered.
+const WHY_EARLY = [["dry", "It was dry or droopy"], ["away", "Going away"], ["handy", "Just convenient"], ["other", "Other"]];
+const WHY_LATE = [["damp", "It was still damp"], ["busy", "Busy or away"], ["other", "Other"]];
+const WHY_TXT = { dry: "it was dry", away: "before a trip", handy: "convenient", damp: "it was still damp", busy: "busy or away", other: "off schedule" };
+// Days early (+, from one day) or late (-, from two days) against the date the plant was due, else 0.
+function offBy(p) { if (!p.lastWatered) return 0; const n = daysBetween(today(), waterDue(p)); return n >= 1 || n <= -2 ? n : 0; }
+const saidDry = (cues) => (cues || []).some((c) => TOO_DRY.includes(c) || c === "dry" || c === "light pot");
+const offTxt = (n) => `${Math.abs(n)} day${Math.abs(n) === 1 ? "" : "s"} ${n > 0 ? "early" : "late"}`;
+function askWhy(p, at, off, msg) {
+  const el = $("#toast"); el.textContent = ""; el.classList.add("ask");
+  const q = document.createElement("p"); q.className = "ask-q"; q.textContent = `${msg}, ${offTxt(off)}. Why?`;
+  const chips = document.createElement("div"); chips.className = "ask-chips";
+  for (const [k, label] of off > 0 ? WHY_EARLY : WHY_LATE) {
+    const b = document.createElement("button"); b.type = "button"; b.className = "toggle"; b.textContent = label;
+    b.addEventListener("click", () => { hideToast(); saveWhy(p.id, at, k, off); });
+    chips.append(b);
+  }
+  const undo = document.createElement("button"); undo.type = "button"; undo.className = "toast-act"; undo.textContent = "Undo";
+  undo.addEventListener("click", () => { hideToast(); undoEntry(p.id, at); });
+  const skip = document.createElement("button"); skip.type = "button"; skip.className = "x ask-x"; skip.setAttribute("aria-label", "Skip"); skip.innerHTML = IC.x;
+  skip.addEventListener("click", hideToast);
+  el.append(skip, q, chips, undo);
+  el.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, 15000);
+}
+async function saveWhy(id, at, why, off) {
+  const p = getPlant(id), log = (p?.log || []).slice(), i = log.findIndex((x) => x.at === at);
+  if (i < 0) return;
+  const e = { ...log[i], why, off }, upd = {}, teach = why === "dry" || why === "damp";
+  let msg = "Got it. That won't change its schedule.";
+  if (teach && isSmart(p)) {
+    // Dry early: come 10 to 20% sooner (one sign, and the owner leans dry). Still damp when late: wait 10 to 30% longer.
+    const plan = smartPlan(p), t = p.waterTune || 1, r = (plan.days - off) / plan.days;
+    const n = clampTune(t * (why === "dry" ? Math.max(0.8, Math.min(0.9, r)) : Math.max(1.1, Math.min(1.3, r))));
+    if (n !== t) {
+      upd.waterTune = n; e.every = clampDays(plan.raw * plan.cal * n);
+      e.prev = { ...(e.prev || {}) }; if (!("waterTune" in e.prev)) e.prev.waterTune = p.waterTune ?? null;
+      msg = `Got it. ${nm(p)} now every ${e.every} days.`;
+    } else msg = `Got it. ${nm(p)} stays at every ${plan.days} days.`;
+  } else if (teach) msg = `Noted. You set its ${p.waterEvery || 7}-day interval, so it stays.`;
+  log[i] = e; upd.log = log;
+  if (await write(() => plantRef(id).update(upd))) toast(msg, { label: "Undo", run: () => undoEntry(id, at) });
 }
 async function undoEntry(id, at) {
   const p = getPlant(id), log = p?.log || [], e = log.find((x) => x.at === at);
@@ -517,7 +571,7 @@ async function undoEntry(id, at) {
 }
 function actLabel(e) {
   const ev = e.every ? ` · now every ${e.every} days` : "";
-  if (e.t === "water") return (e.fed ? "Watered and fed" : "Watered") + ev;
+  if (e.t === "water") return (e.fed ? "Watered and fed" : "Watered") + (e.why ? `, ${offTxt(e.off || 0)} (${WHY_TXT[e.why] || e.why})` : "") + ev;
   if (e.t === "check") return "Still damp, checking later" + ev;
   if (e.t === "inspect") return e.note === "all clear" ? "Pest check" : "Check-in skipped";
   if (e.t === "issue") return "Problem flagged";
@@ -821,14 +875,14 @@ function activitySheet() {
 function refreshActivity() { if ($("#sheet").hidden || !S.actOpen) return; const top = $("#sheetBody").scrollTop; $("#sheetBody").innerHTML = activitySheet(); $("#sheetBody").scrollTop = top; }
 function waterSheet(p) {
   const d = dueItems(p), n = daysBetween(today(), d.w), picked = S.cues[p.id] || [];
-  const feedDueNow = !!(d.f && d.f <= today()), feedable = (p.care?.feed || "standard") !== "none";
+  const feedDueNow = feedsNow(p), feedable = (p.care?.feed || "standard") !== "none";
   S.wq = { id: p.id, fed: feedDueNow };
   const sub = [n < 0 ? `${-n} day${n === -1 ? "" : "s"} late` : n === 0 ? "Due today" : `Due ${dayName(d.w)}`, roomOf(p)?.name].filter(Boolean).join(" · ");
   return sheetTop(`Water ${nm(p)}`, sub) + `<form class="f" id="waterForm" data-id="${p.id}">
     <div class="field"><label>Anything to add?</label><div class="tags">
       ${feedable ? `<button type="button" class="toggle" data-act="wq-fed" aria-pressed="${feedDueNow}">Fed too</button>` : ""}
       ${CUE_WORDS.map((cw) => `<button type="button" class="toggle" data-act="cue" data-id="${p.id}" data-cue="${cw}" aria-pressed="${picked.includes(cw)}">${cw}</button>`).join("")}
-    </div>${feedDueNow ? `<small>Feeding is due, so Fed too is on. Tap it off if you skipped it.</small>` : ""}</div>
+    </div></div>
     <div class="field"><label for="wf-note">Note</label><input type="text" id="wf-note" name="note" placeholder="Drained fast, new leaf coming"></div>
     <div class="actions"><button class="btn primary wide" type="submit">Watered</button><button class="btn wide" type="button" data-act="damp" data-id="${p.id}">Still damp</button></div>
     <button class="btn plain" type="button" data-act="open-plant" data-id="${p.id}">More about ${esc(nm(p))}</button></form>`;
@@ -1037,7 +1091,7 @@ function giftedSheet(p) {
     ${progressSection(p)}
     ${familySection(p)}
     ${p.notes ? `<section><h3 class="group-h">Notes</h3><div class="group"><p class="kv" style="white-space:pre-wrap;display:block">${esc(p.notes)}</p></div></section>` : ""}
-    ${log.length ? `<details class="more-d"><summary>History · ${log.length}</summary><div class="group" style="margin-top:8px"><ul class="log">${log.map((e) => `<li><span>${esc(short(e.d))}</span><span>${esc(e.t === "water" ? "Watered" : e.t)}${e.note ? ` · ${esc(e.note)}` : ""}</span></li>`).join("")}</ul></div></details>` : ""}
+    ${log.length ? `<details class="more-d"><summary>History · ${log.length}</summary><div class="group" style="margin-top:8px"><ul class="log">${log.map((e) => `<li><span>${esc(short(e.d))}</span><span>${esc(e.t === "water" ? "Watered" + (e.why ? `, ${WHY_TXT[e.why] || e.why}` : "") : e.t)}${e.note ? ` · ${esc(e.note)}` : ""}</span></li>`).join("")}</ul></div></details>` : ""}
     <div class="actions"><button class="btn wide" data-act="gift" data-id="${p.id}">Edit gift details</button><button class="btn wide" data-act="ungift" data-id="${p.id}">It's back with me</button><button class="btn danger" data-act="del-plant" data-id="${p.id}">Delete plant</button></div>`;
 }
 function progressSection(p) {
@@ -1144,8 +1198,8 @@ function divideForm(p) {
     <div class="field"><label for="df-names">Nicknames</label><input type="text" id="df-names" name="names" placeholder="Fern, Moss"><small>Optional. One per pot, with commas.</small></div>
     <div class="row2"><div class="field"><label for="df-pot">Pots</label><input type="text" id="df-pot" name="pot" placeholder="4 in nursery pot"></div>
     <div class="field"><label for="df-spot">Spot</label><input type="text" id="df-spot" name="spot" value="${esc(p.spot)}"></div></div>
-    <div class="cuepick" role="group" aria-label="Done at potting"><button type="button" class="toggle" data-act="df-flag" data-k="watered" aria-pressed="true">Watered them</button><button type="button" class="toggle" data-act="df-flag" data-k="fed" aria-pressed="false">Fed them</button></div>
-    <input type="hidden" name="watered" value="1"><input type="hidden" name="fed" value="">
+    <div class="cuepick" role="group" aria-label="Done at potting"><button type="button" class="toggle" data-act="df-flag" data-k="watered" aria-pressed="true">Watered them</button><button type="button" class="toggle" data-act="df-flag" data-k="fed" aria-pressed="${feedsNow(p)}">Fed them</button></div>
+    <input type="hidden" name="watered" value="1"><input type="hidden" name="fed" value="${feedsNow(p) ? "1" : ""}">
     <div class="actions"><button class="btn primary" type="submit">Add the new pots</button><button class="btn" type="button" data-act="open-plant" data-id="${p.id}">Cancel</button></div>
   </form>`;
 }
@@ -1155,15 +1209,15 @@ async function saveDivide(f) {
   const names = String(fd.get("names") || "").split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
   const watered = !!fd.get("watered"), fed = !!fd.get("fed");
   const pot = String(fd.get("pot") || "").trim(), spot = String(fd.get("spot") || "").trim();
-  const entry = { d, t: "water", fed };
-  const base = { species: p.species || "", taxon: p.taxon || "", common: p.common || "", care: p.care || {}, roomId: p.roomId || "", spot, catReach: p.catReach || "", soil: p.soil || "", pot,
-    waterEvery: p.waterEvery || 7, lastWatered: watered ? d : p.lastWatered || null, lastFed: fed ? d : p.lastFed || null, repotted: d, noFeedUntil: addDays(d, 42),
+  const entry = { d, t: "water", fed, ...foodOf(p, fed) };
+  const base = { species: p.species || "", taxon: p.taxon || "", common: p.common || "", care: p.care || {}, feedWith: p.feedWith || "", roomId: p.roomId || "", spot, catReach: p.catReach || "", soil: p.soil || "", pot,
+    waterEvery: p.waterEvery || 7, lastWatered: watered ? d : p.lastWatered || null, lastFed: fed ? d : p.lastFed || null, repotted: d,
     acquired: d, source: `Divided from ${nm(p)}`, parentId: p.id, origin: { t: "division", d }, created: today() };
   const ok = await write(async () => {
     for (let i = 0; i < n; i++) await S.db.collection("plants").add({ ...base, name: names[i] || "", log: [{ d, t: "repot", note: `divided from ${nm(p)}` }, ...(watered ? [entry] : [])] });
     let log = withLog(p, { d, t: "repot", note: `divided into ${n + 1}` });
     if (watered) log = [...log, entry].slice(-150);
-    const upd = { repotted: d, noFeedUntil: addDays(d, 42), log };
+    const upd = { repotted: d, log };
     if (watered) upd.lastWatered = d; if (fed) upd.lastFed = d;
     await plantRef(p.id).update(upd);
   }, n === 1 ? `Added a division of ${nm(p)}` : `Added ${n} divisions of ${nm(p)}`);
@@ -1173,7 +1227,7 @@ async function saveDivide(f) {
 function plantSheet(p) {
   if (p.gifted) return giftedSheet(p);
   const c = p.care || {}, d = dueItems(p), t = today(), w = d.w, n = daysBetween(t, w);
-  const feedNow = !!(d.f && d.f <= t), inspNow = d.i <= t, picked = S.cues[p.id] || [];
+  const feedNow = feedsNow(p), inspNow = d.i <= t, picked = S.cues[p.id] || [];
   const big = n < 0 ? `${-n} day${n === -1 ? "" : "s"} late` : cap(dayName(w));
   const how = [c.method === "bottom" ? "Bottom water: sit it in a tray for 20 to 30 minutes." : "Water until it drains, then empty the saucer.", c.tapWater === "avoid" ? "Use filtered, distilled or rain water." : ""].filter(Boolean).join(" ");
   const notes = [];
@@ -1183,7 +1237,7 @@ function plantSheet(p) {
   const kv = (k, v) => v ? `<div class="kv long"><span>${k}</span><span>${esc(v)}</span></div>` : "";
   const care = [kv("Light it likes", [c.light, c.lightNeed && !String(c.light || "").toLowerCase().includes(c.lightNeed) ? `(${c.lightNeed})` : ""].filter(Boolean).join(" ")), kv("Water", c.water), kv("Humidity", c.humidity),
     kv("Pets", c.toxic ? (typeof c.toxic === "string" ? c.toxic : "Toxic to cats and dogs") : (c.toxic === false ? "Pet-safe" : "")),
-    kv("Rest season", c.dormancy), kv("Feed", FEED[c.feed || "standard"]), kv("Propagate", c.propagate)].join("");
+    kv("Rest season", c.dormancy), kv("Feed", p.feedWith && (c.feed || "standard") !== "none" && inSeason(p) ? `${p.feedWith}, with each watering` : FEED[c.feed || "standard"]), kv("Propagate", c.propagate)].join("");
   const e = envOf(p);
   const envH = [kv("Where", where(p)), kv("Setting", e.setting ? cap(e.setting) : ""), kv("Light it gets", envLight(p)), kv("Light reading", readingText(e)),
     kv("Pot", envPot(p)), kv("Growing medium", p.soil ? cap(p.soil) : ""), kv("Got it", [gotIt(p.acquired), p.source].filter(Boolean).join(" · "))].join("");
@@ -1193,7 +1247,7 @@ function plantSheet(p) {
       <h2>${esc(nm(p))}${catTag(p)}</h2>${p.name && p.common ? `<p class="common">${esc(p.common)}</p>` : ""}${p.species ? `<p class="sp">${esc(p.species)}</p>` : ""}<p class="where">${esc(where(p))}</p>${p.name ? "" : `<button class="btn small" data-act="edit-plant" data-id="${p.id}" data-focus="pf-name" style="margin-top:6px">Give it a nickname</button>`}</div>
     ${notes.join("")}
     <section class="status">
-      <div><p class="k">Next drink</p><p class="big${n < 0 ? " late-t" : ""}">${esc(big)}</p><p class="small">Last watered ${esc(rel(p.lastWatered))} · every ${everyOf(p)} days${isSmart(p) ? " (smart)" : ""}${feedNow ? " · feed with this one" : ""}</p></div>
+      <div><p class="k">Next drink</p><p class="big${n < 0 ? " late-t" : ""}">${esc(big)}</p><p class="small">Last watered ${esc(rel(p.lastWatered))} · every ${everyOf(p)} days${isSmart(p) ? " (smart)" : ""}</p></div>
       ${n <= 0 || isSmart(p) ? `<div class="cuepick" role="group" aria-label="What you noticed">${CUE_WORDS.map((cw) => `<button class="toggle" data-act="cue" data-id="${p.id}" data-cue="${cw}" aria-pressed="${picked.includes(cw)}">${cw}</button>`).join("")}</div>` : ""}
       <div class="actions">
         ${feedNow ? `<button class="btn primary wide" data-act="water" data-fed="1" data-id="${p.id}">Watered + fed</button><button class="btn wide" data-act="water" data-id="${p.id}">Water only</button>`
@@ -1469,9 +1523,10 @@ function plantForm(p) {
       <div class="field"><label for="pf-wgroup">Kind of drinker</label><select id="pf-wgroup" name="c.waterGroup">${opt("", c.waterGroup, `Guess from the species (${WATER_GROUPS[guessGroup(p)].label.toLowerCase()})`)}${Object.entries(WATER_GROUPS).map(([k, g]) => opt(k, c.waterGroup, g.label)).join("")}</select></div>
   <div class="row2"><div class="field"><label for="pf-every">Check water every</label><input type="number" id="pf-every" name="waterEvery" min="1" max="60" value="${esc(p.waterEvery || 7)}"><small>days</small></div>
       <div class="field"><label for="pf-last">Last watered</label><input type="date" id="pf-last" name="lastWatered" value="${esc(p.lastWatered || "")}"></div></div>
+      <div class="field"><label for="pf-food">Fertilizer</label><input type="text" id="pf-food" name="feedWith" enterkeyhint="done" value="${esc(p.id ? p.feedWith || "" : usualFood())}" placeholder="e.g. liquid plant food"></div>
       <div class="row2"><div class="field"><label for="pf-fedlast">Last fed</label><input type="date" id="pf-fedlast" name="lastFed" value="${esc(p.lastFed || "")}"></div>
       <div class="field"><label for="pf-fedevery">Feed every</label><input type="number" id="pf-fedevery" name="feedEvery" min="1" max="365" value="${esc(p.feedEvery || "")}" placeholder="${FEED_DAYS[c.feed || "standard"] || ""}"><small>days</small></div></div>
-      <div class="row2"><div class="field"><label for="pf-season">Feed when</label><select id="pf-season" name="feedYearRound">${opt("", p.feedYearRound ? "1" : "", "Spring and summer")}${opt("1", p.feedYearRound ? "1" : "", "All year")}</select></div>
+      <div class="row2"><div class="field"><label for="pf-season">Feed when</label><select id="pf-season" name="feedYearRound">${opt("", p.feedYearRound === false ? "" : "1", "Spring and summer")}${opt("1", p.feedYearRound === false ? "" : "1", "All year")}</select></div>
       <div class="field"><label for="pf-nofeed">Pause feeding until</label><input type="date" id="pf-nofeed" name="noFeedUntil" value="${esc(p.noFeedUntil || "")}"></div></div>
       <div class="row2"><div class="field"><label for="pf-insp">Check-in every</label><input type="number" id="pf-insp" name="inspectEvery" min="1" max="365" value="${esc(p.inspectEvery || "")}" placeholder="30"><small>days</small></div>
       <div class="field"><label for="pf-insplast">Last check-in</label><input type="date" id="pf-insplast" name="lastInspected" value="${esc(p.lastInspected || "")}"></div></div>
@@ -1523,7 +1578,7 @@ async function savePlant(form) {
   for (const k of ["lastFed", "noFeedUntil", "lastInspected", "repotted"]) rec[k] = rec[k] || null;
   if (old && rec.lastInspected !== (old.lastInspected || null)) rec.inspectNext = null;
   for (const k of ["feedEvery", "inspectEvery"]) rec[k] = rec[k] ? Math.max(1, Math.min(365, parseInt(rec[k], 10) || 0)) || null : null;
-  rec.feedYearRound = rec.feedYearRound === "1";
+  rec.feedYearRound = rec.feedYearRound === "1"; rec.feedWith = String(rec.feedWith || "").trim();
   rec.care = care; rec.env = env;
   if (env.potSize || env.potType || env.drainage) rec.pot = envPot({ env });
   if (rec.roomId === "__new") {
@@ -1685,8 +1740,9 @@ document.addEventListener("click", async (ev) => {
       if (!p) return; const fed = !!t.dataset.fed; t.disabled = true;
       const upd = { lastWatered: today(), snoozeUntil: null };
       if (fed) upd.lastFed = today();
-      const { _every, ...lt } = learn(p, "water", S.cues[id] || []); Object.assign(upd, lt);
-      if (await logAct(p, { t: "water", fed, cues: S.cues[id] || [], ...(_every ? { every: _every } : {}) }, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`)) delete S.cues[id];
+      const off = offBy(p), { _every, ...lt } = learn(p, "water", S.cues[id] || []); Object.assign(upd, lt);
+      const at = await logAct(p, { t: "water", fed, ...foodOf(p, fed), cues: S.cues[id] || [], ...(_every ? { every: _every } : {}) }, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`);
+      if (at) { const said = saidDry(S.cues[id]); delete S.cues[id]; if (off && !_every && !(off > 0 && said)) askWhy(p, at, off, `Watered ${nm(p)}`); }
       t.disabled = false; return;
     }
     case "water-ask": if (p) { S.sheetPlant = null; S.actOpen = false; openSheet(waterSheet(p)); } return;
@@ -1710,8 +1766,8 @@ document.addEventListener("click", async (ev) => {
       if (await logAct(p, { t: "check", cues: ["damp", ...(cue !== "damp" ? [cue] : []), ...(S.cues[id] || [])], ...(_every ? { every: _every } : {}) }, { snoozeUntil: addDays(today(), wait), ...lt }, `Checking ${nm(p)} again ${wait === 1 ? "tomorrow" : `in ${wait} days`}${_every ? `. Next gap ${_every} days` : ""}`)) { delete S.cues[id]; if (fromStep) closeSheet(); }
       return;
     }
-    case "fed": return p && logAct(p, { t: "note", note: "fed" }, { lastFed: today() }, `Fed ${nm(p)}`);
-    case "repot": { if (!p) return; const { _every, ...lt } = learn(p, "repot", []); return logAct(p, { t: "repot" }, { repotted: today(), noFeedUntil: addDays(today(), 42), ...lt }, "Repot logged. Feeding pauses for six weeks."); }
+    case "fed": return p && logAct(p, { t: "note", note: "fed", ...foodOf(p, true) }, { lastFed: today() }, `Fed ${nm(p)}`);
+    case "repot": { if (!p) return; const { _every, ...lt } = learn(p, "repot", []); return logAct(p, { t: "repot" }, { repotted: today(), ...lt }, "Repot logged."); }
     case "inspect-ok": return p && logAct(p, { t: "inspect", note: "all clear" }, { lastInspected: today(), inspectNext: null }, "Pest check logged");
     case "inspect-skip": return p && logAct(p, { t: "inspect", note: "skipped" }, { lastInspected: today(), inspectNext: null }, "Skipped. Next check-in in a month.");
     case "inspect-issue": {
@@ -1855,9 +1911,10 @@ document.addEventListener("submit", async (ev) => {
       const p = getPlant(f.dataset.id), note = String(new FormData(f).get("note") || "").trim(), fed = !!S.wq?.fed;
       if (!p) return;
       const upd = { lastWatered: today(), snoozeUntil: null }; if (fed) upd.lastFed = today();
-      const { _every, ...lt } = learn(p, "water", S.cues[p.id] || []); Object.assign(upd, lt);
-      const entry = { t: "water", fed, cues: S.cues[p.id] || [] }; if (note) entry.note = note; if (_every) entry.every = _every;
-      if (await logAct(p, entry, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`)) { delete S.cues[p.id]; closeSheet(); }
+      const off = offBy(p), { _every, ...lt } = learn(p, "water", S.cues[p.id] || []); Object.assign(upd, lt);
+      const entry = { t: "water", fed, ...foodOf(p, fed), cues: S.cues[p.id] || [] }; if (note) entry.note = note; if (_every) entry.every = _every;
+      const at = await logAct(p, entry, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`);
+      if (at) { const said = saidDry(S.cues[p.id]); delete S.cues[p.id]; closeSheet(); if (off && !_every && !(off > 0 && said)) askWhy(p, at, off, `Watered ${nm(p)}`); }
     }
   } finally { btns.forEach((b) => { if (b.isConnected) b.disabled = false; }); }
 });
@@ -1870,11 +1927,12 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#she
 document.addEventListener("keydown", (e) => { const i = e.target; if (e.key !== "Enter" || e.isComposing || !i.matches?.('input[enterkeyhint="done"]') || !i.form) return; e.preventDefault(); i.blur(); i.form.requestSubmit(); });
 
 let toastTimer;
+function hideToast() { const el = $("#toast"); el.hidden = true; el.classList.remove("ask"); clearTimeout(toastTimer); }
 function toast(msg, action) {
-  const el = $("#toast"); el.textContent = msg;
+  const el = $("#toast"); el.classList.remove("ask"); el.textContent = msg;
   if (action) {
     const b = document.createElement("button"); b.type = "button"; b.className = "toast-act"; b.textContent = action.label;
-    b.addEventListener("click", () => { el.hidden = true; clearTimeout(toastTimer); action.run(); });
+    b.addEventListener("click", () => { hideToast(); action.run(); });
     el.append(b);
   }
   el.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => (el.hidden = true), action ? 6000 : 2800);

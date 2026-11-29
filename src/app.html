@@ -233,6 +233,12 @@ h2 .cat svg { width: 20px; height: 20px; }
 .toast:not([hidden]) { display: flex; align-items: center; gap: 14px; }
 .toast-act { border: 0; background: none; color: var(--water-deep); font: inherit; font-weight: 700; padding: 6px 2px; margin: -6px 0; cursor: pointer; }
 .done-t { color: var(--ok); }
+.toast.ask:not([hidden]) { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; width: min(420px, calc(100% - 32px)); padding: 14px 14px 12px 16px; }
+.ask-q { grid-column: 1; font-weight: 600; }
+.ask-x { grid-column: 2; grid-row: 1; width: 28px; height: 28px; }
+.ask-chips { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
+.ask-chips .toggle { min-height: 34px; padding: 6px 12px; font-size: 14px; background: var(--water-soft); color: var(--water-deep); font-weight: 600; }
+.toast.ask .toast-act { grid-column: 1 / -1; justify-self: start; margin: 0; padding: 2px 0; }
 .row .btn.small { flex: none; }
 /* species picker */
 .sp-pick { position: relative; }
@@ -505,7 +511,50 @@ async function logAct(p, entry, upd, msg) {
   for (const k of Object.keys(upd)) if (UNDO_KEYS.includes(k)) prev[k] = p[k] ?? null;
   const ok = await write(() => plantRef(p.id).update({ ...upd, log: withLog(p, { ...entry, at, prev }) }));
   if (ok) toast(msg, { label: "Undo", run: () => undoEntry(p.id, at) });
-  return ok;
+  return ok && at;
+}
+// Off-schedule waterings: ask why, so a thirsty plant teaches the schedule and a trip or a handy moment doesn't.
+// The next date always counts from the day it was actually watered.
+const WHY_EARLY = [["dry", "It was dry or droopy"], ["away", "Going away"], ["handy", "Just convenient"], ["other", "Other"]];
+const WHY_LATE = [["damp", "It was still damp"], ["busy", "Busy or away"], ["other", "Other"]];
+const WHY_TXT = { dry: "it was dry", away: "before a trip", handy: "convenient", damp: "it was still damp", busy: "busy or away", other: "off schedule" };
+// Days early (+) or late (-) against the date the plant was due, 0 when within a day of it.
+function offBy(p) { if (!p.lastWatered) return 0; const n = daysBetween(today(), waterDue(p)); return Math.abs(n) >= 2 ? n : 0; }
+const saidDry = (cues) => (cues || []).some((c) => TOO_DRY.includes(c) || c === "dry" || c === "light pot");
+const offTxt = (n) => `${Math.abs(n)} day${Math.abs(n) === 1 ? "" : "s"} ${n > 0 ? "early" : "late"}`;
+function askWhy(p, at, off, msg) {
+  const el = $("#toast"); el.textContent = ""; el.classList.add("ask");
+  const q = document.createElement("p"); q.className = "ask-q"; q.textContent = `${msg}, ${offTxt(off)}. Why?`;
+  const chips = document.createElement("div"); chips.className = "ask-chips";
+  for (const [k, label] of off > 0 ? WHY_EARLY : WHY_LATE) {
+    const b = document.createElement("button"); b.type = "button"; b.className = "toggle"; b.textContent = label;
+    b.addEventListener("click", () => { hideToast(); saveWhy(p.id, at, k, off); });
+    chips.append(b);
+  }
+  const undo = document.createElement("button"); undo.type = "button"; undo.className = "toast-act"; undo.textContent = "Undo";
+  undo.addEventListener("click", () => { hideToast(); undoEntry(p.id, at); });
+  const skip = document.createElement("button"); skip.type = "button"; skip.className = "x ask-x"; skip.setAttribute("aria-label", "Skip"); skip.innerHTML = IC.x;
+  skip.addEventListener("click", hideToast);
+  el.append(skip, q, chips, undo);
+  el.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, 15000);
+}
+async function saveWhy(id, at, why, off) {
+  const p = getPlant(id), log = (p?.log || []).slice(), i = log.findIndex((x) => x.at === at);
+  if (i < 0) return;
+  const e = { ...log[i], why, off }, upd = {}, teach = why === "dry" || why === "damp";
+  let msg = "Got it. That won't change its schedule.";
+  if (teach && isSmart(p)) {
+    // Dry early: come 10 to 20% sooner (one sign, and the owner leans dry). Still damp when late: wait 10 to 30% longer.
+    const plan = smartPlan(p), t = p.waterTune || 1, r = (plan.days - off) / plan.days;
+    const n = clampTune(t * (why === "dry" ? Math.max(0.8, Math.min(0.9, r)) : Math.max(1.1, Math.min(1.3, r))));
+    if (n !== t) {
+      upd.waterTune = n; e.every = clampDays(plan.raw * plan.cal * n);
+      e.prev = { ...(e.prev || {}) }; if (!("waterTune" in e.prev)) e.prev.waterTune = p.waterTune ?? null;
+      msg = `Got it. ${nm(p)} now every ${e.every} days.`;
+    } else msg = `Got it. ${nm(p)} stays at every ${plan.days} days.`;
+  } else if (teach) msg = `Noted. You set its ${p.waterEvery || 7}-day interval, so it stays.`;
+  log[i] = e; upd.log = log;
+  if (await write(() => plantRef(id).update(upd))) toast(msg, { label: "Undo", run: () => undoEntry(id, at) });
 }
 async function undoEntry(id, at) {
   const p = getPlant(id), log = p?.log || [], e = log.find((x) => x.at === at);
@@ -517,7 +566,7 @@ async function undoEntry(id, at) {
 }
 function actLabel(e) {
   const ev = e.every ? ` · now every ${e.every} days` : "";
-  if (e.t === "water") return (e.fed ? "Watered and fed" : "Watered") + ev;
+  if (e.t === "water") return (e.fed ? "Watered and fed" : "Watered") + (e.why ? `, ${offTxt(e.off || 0)} (${WHY_TXT[e.why] || e.why})` : "") + ev;
   if (e.t === "check") return "Still damp, checking later" + ev;
   if (e.t === "inspect") return e.note === "all clear" ? "Pest check" : "Check-in skipped";
   if (e.t === "issue") return "Problem flagged";
@@ -1037,7 +1086,7 @@ function giftedSheet(p) {
     ${progressSection(p)}
     ${familySection(p)}
     ${p.notes ? `<section><h3 class="group-h">Notes</h3><div class="group"><p class="kv" style="white-space:pre-wrap;display:block">${esc(p.notes)}</p></div></section>` : ""}
-    ${log.length ? `<details class="more-d"><summary>History · ${log.length}</summary><div class="group" style="margin-top:8px"><ul class="log">${log.map((e) => `<li><span>${esc(short(e.d))}</span><span>${esc(e.t === "water" ? "Watered" : e.t)}${e.note ? ` · ${esc(e.note)}` : ""}</span></li>`).join("")}</ul></div></details>` : ""}
+    ${log.length ? `<details class="more-d"><summary>History · ${log.length}</summary><div class="group" style="margin-top:8px"><ul class="log">${log.map((e) => `<li><span>${esc(short(e.d))}</span><span>${esc(e.t === "water" ? "Watered" + (e.why ? `, ${WHY_TXT[e.why] || e.why}` : "") : e.t)}${e.note ? ` · ${esc(e.note)}` : ""}</span></li>`).join("")}</ul></div></details>` : ""}
     <div class="actions"><button class="btn wide" data-act="gift" data-id="${p.id}">Edit gift details</button><button class="btn wide" data-act="ungift" data-id="${p.id}">It's back with me</button><button class="btn danger" data-act="del-plant" data-id="${p.id}">Delete plant</button></div>`;
 }
 function progressSection(p) {
@@ -1685,8 +1734,9 @@ document.addEventListener("click", async (ev) => {
       if (!p) return; const fed = !!t.dataset.fed; t.disabled = true;
       const upd = { lastWatered: today(), snoozeUntil: null };
       if (fed) upd.lastFed = today();
-      const { _every, ...lt } = learn(p, "water", S.cues[id] || []); Object.assign(upd, lt);
-      if (await logAct(p, { t: "water", fed, cues: S.cues[id] || [], ...(_every ? { every: _every } : {}) }, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`)) delete S.cues[id];
+      const off = offBy(p), { _every, ...lt } = learn(p, "water", S.cues[id] || []); Object.assign(upd, lt);
+      const at = await logAct(p, { t: "water", fed, cues: S.cues[id] || [], ...(_every ? { every: _every } : {}) }, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`);
+      if (at) { const said = saidDry(S.cues[id]); delete S.cues[id]; if (off && !_every && !(off > 0 && said)) askWhy(p, at, off, `Watered ${nm(p)}`); }
       t.disabled = false; return;
     }
     case "water-ask": if (p) { S.sheetPlant = null; S.actOpen = false; openSheet(waterSheet(p)); } return;
@@ -1855,9 +1905,10 @@ document.addEventListener("submit", async (ev) => {
       const p = getPlant(f.dataset.id), note = String(new FormData(f).get("note") || "").trim(), fed = !!S.wq?.fed;
       if (!p) return;
       const upd = { lastWatered: today(), snoozeUntil: null }; if (fed) upd.lastFed = today();
-      const { _every, ...lt } = learn(p, "water", S.cues[p.id] || []); Object.assign(upd, lt);
+      const off = offBy(p), { _every, ...lt } = learn(p, "water", S.cues[p.id] || []); Object.assign(upd, lt);
       const entry = { t: "water", fed, cues: S.cues[p.id] || [] }; if (note) entry.note = note; if (_every) entry.every = _every;
-      if (await logAct(p, entry, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`)) { delete S.cues[p.id]; closeSheet(); }
+      const at = await logAct(p, entry, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`);
+      if (at) { const said = saidDry(S.cues[p.id]); delete S.cues[p.id]; closeSheet(); if (off && !_every && !(off > 0 && said)) askWhy(p, at, off, `Watered ${nm(p)}`); }
     }
   } finally { btns.forEach((b) => { if (b.isConnected) b.disabled = false; }); }
 });
@@ -1870,11 +1921,12 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#she
 document.addEventListener("keydown", (e) => { const i = e.target; if (e.key !== "Enter" || e.isComposing || !i.matches?.('input[enterkeyhint="done"]') || !i.form) return; e.preventDefault(); i.blur(); i.form.requestSubmit(); });
 
 let toastTimer;
+function hideToast() { const el = $("#toast"); el.hidden = true; el.classList.remove("ask"); clearTimeout(toastTimer); }
 function toast(msg, action) {
-  const el = $("#toast"); el.textContent = msg;
+  const el = $("#toast"); el.classList.remove("ask"); el.textContent = msg;
   if (action) {
     const b = document.createElement("button"); b.type = "button"; b.className = "toast-act"; b.textContent = action.label;
-    b.addEventListener("click", () => { el.hidden = true; clearTimeout(toastTimer); action.run(); });
+    b.addEventListener("click", () => { hideToast(); action.run(); });
     el.append(b);
   }
   el.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => (el.hidden = true), action ? 6000 : 2800);

@@ -485,7 +485,7 @@ async function boot() {
   for (const name of ["plants", "rooms", "props", "checkins"]) {
     db.collection(name).onSnapshot((snap) => {
       const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      if (name === "plants") { S.plants = docs.filter((p) => !p.gifted); S.gifted = docs.filter((p) => p.gifted); }
+      if (name === "plants") { S.plants = docs.filter((p) => !p.gifted && !p.died); S.gifted = docs.filter((p) => p.gifted); S.lost = docs.filter((p) => p.died && !p.gifted); }
       else S[name] = docs;
       S.loaded[name] = true;
       render();
@@ -506,7 +506,7 @@ async function write(fn, okMsg) {
   }
 }
 const plantRef = (id) => S.db.collection("plants").doc(id);
-const getPlant = (id) => S.plants.find((p) => p.id === id) || (S.gifted || []).find((p) => p.id === id);
+const getPlant = (id) => S.plants.find((p) => p.id === id) || (S.gifted || []).find((p) => p.id === id) || (S.lost || []).find((p) => p.id === id);
 function withLog(p, entry) { return [...(p.log || []), { d: today(), ...entry }].slice(-150); }
 // Undoable actions: each log entry remembers the fields it changed (prev), so it can be taken back
 // from the toast, from Done today, or from Recent activity.
@@ -867,7 +867,7 @@ function doneRow(p, e, withDate) {
 }
 function activitySheet() {
   const since = addDays(today(), -14);
-  const all = [...S.plants, ...(S.gifted || [])].flatMap((p) => (p.log || []).filter((e) => e.d >= since && e.d <= today()).map((e) => [p, e]))
+  const all = allPlants().flatMap((p) => (p.log || []).filter((e) => e.d >= since && e.d <= today()).map((e) => [p, e]))
     .sort((a, b) => (b[1].d + (b[1].at || "")).localeCompare(a[1].d + (a[1].at || ""))).slice(0, 80);
   return sheetTop("Recent activity", "The last two weeks") +
     (all.length ? `<div class="group">${all.map(([p, e]) => doneRow(p, e, true)).join("")}</div>` : `<p class="lede">Nothing logged in the last two weeks.</p>`);
@@ -932,7 +932,10 @@ function renderPlantList() {
   const gifted = (S.gifted || []).filter((p) => !q || [p.name, p.common, p.species, p.gifted?.to].join(" ").toLowerCase().includes(q))
     .sort((a, b) => String(b.gifted?.date || "").localeCompare(String(a.gifted?.date || "")));
   const giftH = gifted.length ? `<section><h2 class="group-h">Gifted</h2><div class="group">${gifted.map((p) => `<div class="row"><button class="main" data-act="open-plant" data-id="${p.id}">${mark(p)}<span class="lines"><span class="name">${esc(nm(p))}</span><span class="sub">${esc(["to " + (p.gifted.to || "someone"), p.gifted.date && short(p.gifted.date), lastVisit(p) && "visited " + short(lastVisit(p).d)].filter(Boolean).join(" · "))}</span></span></button>${IC.chev}</div>`).join("")}</div></section>` : "";
-  el.innerHTML = keys.length || giftH ? keys.map((k) => `<section><h2 class="group-h">${esc(k)}</h2><div class="group">${groups.get(k).sort((a, b) => nm(a).localeCompare(nm(b))).map(plantRow).join("")}</div></section>`).join("") + giftH
+  const lost = (S.lost || []).filter((p) => !q || [p.name, p.common, p.species].join(" ").toLowerCase().includes(q))
+    .sort((a, b) => String(b.died?.date || "").localeCompare(String(a.died?.date || "")));
+  const lostH = lost.length ? `<section class="memory"><h2 class="group-h">In memory</h2><div class="group">${lost.map((p) => `<div class="row"><button class="main" data-act="open-plant" data-id="${p.id}">${mark(p)}<span class="lines"><span class="name">${esc(nm(p))}</span><span class="sub">${esc([ripCause(p.died), p.died.date && short(p.died.date)].filter(Boolean).join(" · "))}</span></span></button>${IC.chev}</div>`).join("")}</div></section>` : "";
+  el.innerHTML = keys.length || giftH || lostH ? keys.map((k) => `<section><h2 class="group-h">${esc(k)}</h2><div class="group">${groups.get(k).sort((a, b) => nm(a).localeCompare(nm(b))).map(plantRow).join("")}</div></section>`).join("") + giftH + lostH
     : `<p class="lede">No plants match "${esc(S.q)}".</p>`;
 }
 // toxic-to-cats as a small cat icon after the name: orange when cats can reach it, grey when not known
@@ -1094,6 +1097,23 @@ function giftedSheet(p) {
     ${log.length ? `<details class="more-d"><summary>History · ${log.length}</summary><div class="group" style="margin-top:8px"><ul class="log">${log.map((e) => `<li><span>${esc(short(e.d))}</span><span>${esc(e.t === "water" ? "Watered" + (e.why ? `, ${WHY_TXT[e.why] || e.why}` : "") : e.t)}${e.note ? ` · ${esc(e.note)}` : ""}</span></li>`).join("")}</ul></div></details>` : ""}
     <div class="actions"><button class="btn wide" data-act="gift" data-id="${p.id}">Edit gift details</button><button class="btn wide" data-act="ungift" data-id="${p.id}">It's back with me</button><button class="btn danger" data-act="del-plant" data-id="${p.id}">Delete plant</button></div>`;
 }
+// Plants that died: kept "In memory" with what likely went wrong, so the lesson and the family tree stay
+const RIP_CAUSES = ["Too much light", "Too dark", "Not enough water", "Too much water", "Root rot", "Pests", "Too cold", "Repot shock", "Not sure"];
+const ripCause = (r) => (r?.causes || []).map((c, i) => i ? c.toLowerCase() : c).join(", ");
+function memorySheet(p) {
+  const r = p.died, since = [p.acquired, p.created].find((x) => /^\d{4}-\d\d-\d\d$/.test(x || "")), log = (p.log || []).slice(-15).reverse();
+  const causes = ripCause(r);
+  return `<div class="p-head"><button class="x" data-act="close" aria-label="Close">${IC.x}</button>${headArt(p)}
+      <h2>${esc(nm(p))}</h2>${p.name && p.common ? `<p class="common">${esc(p.common)}</p>` : ""}${p.species ? `<p class="sp">${esc(p.species)}</p>` : ""}
+      <p class="where">In memory${since ? ` · ${esc(short(since))} to ${esc(short(r.date))}` : r.date ? ` · ${esc(short(r.date))}` : ""}</p></div>
+    <section class="status"><div><p class="k">What likely happened</p><p class="small" style="color:var(--ink)">${esc(causes || "Not sure")}</p>
+      ${r.note ? `<p class="small" style="white-space:pre-wrap;color:var(--ink);margin-top:6px">${esc(r.note)}</p>` : ""}</div></section>
+    ${progressSection(p)}
+    ${familySection(p)}
+    ${p.notes ? `<section><h3 class="group-h">Notes</h3><div class="group"><p class="kv" style="white-space:pre-wrap;display:block">${esc(p.notes)}</p></div></section>` : ""}
+    ${log.length ? `<details class="more-d"><summary>History · ${log.length}</summary><div class="group" style="margin-top:8px"><ul class="log">${log.map((e) => `<li><span>${esc(short(e.d))}</span><span>${esc(e.t === "water" ? "Watered" + (e.why ? `, ${WHY_TXT[e.why] || e.why}` : "") : e.t)}${e.note ? ` · ${esc(e.note)}` : ""}</span></li>`).join("")}</ul></div></details>` : ""}
+    <div class="actions"><button class="btn wide" data-act="rip" data-id="${p.id}">Edit what happened</button><button class="btn wide" data-act="unrip" data-id="${p.id}">It's still alive</button><button class="btn danger" data-act="del-plant" data-id="${p.id}">Delete plant</button></div>`;
+}
 function progressSection(p) {
   const all = shotsOf(p.id), pics = all.filter((c) => c.assetId);
   const canAdd = !!S.assets && !!S.db;
@@ -1144,7 +1164,7 @@ async function shrink(file) {
   return file;
 }
 /* ---------- family tree: divisions, pups and potted-up cuttings point at their mother with parentId ---------- */
-const allPlants = () => [...S.plants, ...(S.gifted || [])];
+const allPlants = () => [...S.plants, ...(S.gifted || []), ...(S.lost || [])];
 const kidsOf = (id) => allPlants().filter((q) => q.parentId === id && q.id !== id).sort((a, b) => String(a.acquired || a.created || "").localeCompare(String(b.acquired || b.created || "")) || nm(a).localeCompare(nm(b)));
 const propsOf = (id) => S.props.filter((x) => x.parentId === id && !x.plantId && !["sold", "gifted"].includes(x.status));
 const ORIGIN = { division: "Division", pup: "Pup", cutting: "Cutting", "leaf cutting": "Leaf cutting", "air layer": "Air layer", seed: "From seed" };
@@ -1163,7 +1183,7 @@ const GLASS = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" strok
 const railsHtml = (rails) => rails.map((at) => `<i class="rail" style="--at:${at}" aria-hidden="true"></i>`).join("");
 function famRow(q, depth, meId, last, rails = []) {
   const me = q.id === meId, o = originOf(q), kids = kidsOf(q.id).length + propsOf(q.id).length;
-  const tag = q.gifted ? `Gifted to ${q.gifted.to || "someone"}`
+  const tag = q.gifted ? `Gifted to ${q.gifted.to || "someone"}` : q.died ? "In memory"
     : depth === 0 ? (kids ? `Mother plant · ${kids} offshoot${kids === 1 ? "" : "s"}` : "")
     : [o?.t ? ORIGIN[o.t] || cap(o.t) : "Offshoot", o?.d && short(o.d)].filter(Boolean).join(" · ");
   const cls = `fam-row${me ? " me" : ""}${depth ? " kid" : ""}${last ? " last" : ""}`;
@@ -1186,7 +1206,7 @@ function famTree(q, depth, meId, seen, last, rails = []) {
 function familySection(p) {
   const root = rootOf(p), tree = famTree(root, 0, p.id, new Set(), true);
   const has = root.id !== p.id || kidsOf(p.id).length || propsOf(p.id).length;
-  const acts = p.gifted ? "" : `<div class="fam-acts"><button class="btn small" data-act="divide" data-id="${p.id}">Divided it</button><button class="btn small" data-act="new-cutting" data-id="${p.id}">Took a cutting</button></div>`;
+  const acts = p.gifted || p.died ? "" : `<div class="fam-acts"><button class="btn small" data-act="divide" data-id="${p.id}">Divided it</button><button class="btn small" data-act="new-cutting" data-id="${p.id}">Took a cutting</button></div>`;
   if (!has && !acts) return "";
   return `<section><h3 class="group-h">Family</h3><div class="group">${has ? `<div class="fam">${tree}</div>` : `<p class="kv" style="display:block;color:var(--muted);font-size:15px">Split it or took cuttings? Record them here and they stay linked to ${esc(nm(p))}.</p>`}${acts}</div></section>`;
 }
@@ -1226,6 +1246,7 @@ async function saveDivide(f) {
 
 function plantSheet(p) {
   if (p.gifted) return giftedSheet(p);
+  if (p.died) return memorySheet(p);
   const c = p.care || {}, d = dueItems(p), t = today(), w = d.w, n = daysBetween(t, w);
   const feedNow = feedsNow(p), inspNow = d.i <= t, picked = S.cues[p.id] || [];
   const big = n < 0 ? `${-n} day${n === -1 ? "" : "s"} late` : cap(dayName(w));
@@ -1273,7 +1294,7 @@ function plantSheet(p) {
     ${care ? `<section><h3 class="group-h">Care</h3><div class="group">${care}</div></section>` : ""}
     ${p.notes ? `<section><h3 class="group-h">Notes</h3><div class="group"><p class="kv" style="white-space:pre-wrap;display:block">${esc(p.notes)}</p></div></section>` : ""}
     <details class="more-d"><summary>History${log.length ? ` · ${log.length}` : ""}</summary>${log.length ? `<div class="group" style="margin-top:8px"><ul class="log">${log.map((e) => `<li><span>${esc(short(e.d))}</span><span>${esc(label[e.t] || e.t)}${e.fed ? " and fed" : ""}${e.cues?.length ? ` · ${esc(e.cues.join(", "))}` : ""}${e.note ? ` · ${esc(e.note)}` : ""}</span></li>`).join("")}</ul></div>` : `<p class="lede" style="margin-top:6px">Nothing logged yet.</p>`}</details>
-    <div class="actions"><button class="btn wide" data-act="edit-plant" data-id="${p.id}">Edit details</button><button class="btn wide" data-act="gift" data-id="${p.id}">Gifted it</button><button class="btn danger" data-act="del-plant" data-id="${p.id}">Delete plant</button></div>
+    <div class="actions"><button class="btn wide" data-act="edit-plant" data-id="${p.id}">Edit details</button><button class="btn wide" data-act="gift" data-id="${p.id}">Gifted it</button><button class="btn wide" data-act="rip" data-id="${p.id}">It didn't make it</button><button class="btn danger" data-act="del-plant" data-id="${p.id}">Delete plant</button></div>
     ${((k) => k === "alocasia" || artFor(...plantKind(p)) ? `<p class="lede" style="font-size:12px;color:var(--faint);text-align:center">${k === "alocasia" ? ARROW_CREDIT : ART_CREDIT}</p>` : "")(plantKind(p)[0])}`;
 }
 // open a plant that was just added, as soon as the database hands it back
@@ -1801,6 +1822,17 @@ document.addEventListener("click", async (ev) => {
         ${p.gifted ? "" : `<small class="muted" style="padding-left:4px">It leaves your schedule and moves to Gifted at the bottom of Plants.</small>`}
         <div class="actions"><button class="btn primary" type="submit">${p.gifted ? "Save" : "Move to Gifted"}</button><button class="btn" type="button" data-act="close">Cancel</button></div></form>`);
     }
+    case "rip": {
+      if (!p) return; S.sheetPlant = null; const r = p.died || {};
+      return openSheet(sheetTop(p.died ? "What happened" : "Sorry about this one", nm(p)) + `<form class="f" id="ripForm" data-id="${p.id}">
+        <div class="field"><label for="rf-date">When</label><input type="date" id="rf-date" name="date" value="${esc(r.date || today())}"></div>
+        <div class="field"><span class="lab">What likely went wrong?</span><div class="tags" role="group" aria-label="Likely causes">${RIP_CAUSES.map((c) => `<button type="button" class="toggle" data-act="rip-cause" data-v="${esc(c)}" aria-pressed="${!!r.causes?.includes(c)}">${esc(c)}</button>`).join("")}</div></div>
+        <div class="field"><label for="rf-note">Anything to remember?</label><textarea id="rf-note" name="note" placeholder="Next time: less sun, check the soil more often">${esc(r.note)}</textarea></div>
+        ${p.died ? "" : `<small class="muted" style="padding-left:4px">It leaves your schedule and moves to In memory at the bottom of Plants. Its history and family stay.</small>`}
+        <div class="actions"><button class="btn primary" type="submit">${p.died ? "Save" : "Move to In memory"}</button><button class="btn" type="button" data-act="close">Cancel</button></div></form>`);
+    }
+    case "rip-cause": t.setAttribute("aria-pressed", t.getAttribute("aria-pressed") !== "true"); return;
+    case "unrip": return p && write(() => plantRef(id).update({ died: null, lastWatered: today(), log: withLog(p, { t: "note", note: "still alive after all" }) }), `${nm(p)} is back on your schedule`);
     case "visit": {
       if (!p) return; S.sheetPlant = null;
       return openSheet(sheetTop("Log a visit", nm(p)) + `<form class="f" id="visitForm" data-id="${p.id}">
@@ -1872,6 +1904,14 @@ document.addEventListener("submit", async (ev) => {
       const upd = { gifted: { to, date, note } };
       if (!p.gifted) upd.log = withLog(p, { t: "note", note: "gifted to " + to });
       if (await write(() => plantRef(p.id).update(upd), p.gifted ? "Saved" : `${nm(p)} moved to Gifted`)) { S.sheetPlant = p.gifted ? p.id : null; p.gifted ? openSheet(plantSheet(getPlant(p.id))) : closeSheet(); }
+    }
+    else if (f.id === "ripForm") {
+      const p = getPlant(f.dataset.id), fd = new FormData(f), date = String(fd.get("date") || "") || today(), note = String(fd.get("note") || "").trim();
+      if (!p) return;
+      const causes = [...f.querySelectorAll('[data-act="rip-cause"][aria-pressed="true"]')].map((b) => b.dataset.v);
+      const upd = { died: { date, causes, note } };
+      if (!p.died) upd.log = [...(p.log || []), { d: date, t: "note", note: "died" + (causes.length ? ": " + causes.join(", ").toLowerCase() : "") }].slice(-150);
+      if (await write(() => plantRef(p.id).update(upd), p.died ? "Saved" : `${nm(p)} moved to In memory`)) { S.sheetPlant = p.died ? p.id : null; p.died ? openSheet(plantSheet(getPlant(p.id))) : closeSheet(); }
     }
     else if (f.id === "visitForm") {
       const p = getPlant(f.dataset.id), fd = new FormData(f), d = String(fd.get("date") || "") || today(), note = String(fd.get("note") || "").trim();

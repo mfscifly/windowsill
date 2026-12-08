@@ -12,6 +12,7 @@ Three collections. Dates are `YYYY-MM-DD` strings.
 - `lastFed`, `feedEvery` (days, optional), `noFeedUntil`, `feedYearRound`
 - `lastInspected`, `inspectEvery`, `inspectNext` (optional pinned date for the next monthly progress check-in; logging one clears it), `repotted`, `created`
 - `gifted`: `{ to, date }` (gifted plants leave the schedule)
+- `died`: `{ date, causes[], note }` (plants that died leave the schedule and show under "In memory"; history and lineage stay)
 - `care`: `{ light, lightNeed: low|medium|bright indirect|direct, water, humidity, toxic, dormancy, feed: standard|succulent|orchid|none, method: top|bottom, tapWater: ""|avoid, cues[], propagate }`
 - `log[]` (last 150): `{ d, at (ISO time), t: water|check|inspect|issue|repot|move|note, fed, cues[], note, prev }`; `prev` holds the fields the action changed, so it can be undone
 

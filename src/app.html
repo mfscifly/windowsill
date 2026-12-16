@@ -425,10 +425,19 @@ function learn(p, kind, cues, lvl = 2) {
   else if (cues.some((c) => TOO_DRY.includes(c))) n = t * 0.85;
   else if (p.lastWatered && cues.some((c) => c === "dry" || c === "light pot")) { const gap = daysBetween(p.lastWatered, today()); if (gap <= plan.days - 2) n = t * Math.max(0.7, gap / plan.days); }
   n = clampTune(n);
-  return n === t ? {} : { waterTune: n, _every: clampDays(plan.raw * plan.cal * n) };
+  return n === t ? {} : { waterTune: n, _every: clampDays(plan.raw * plan.cal * n), _was: plan.days };
 }
+// "every 18 → 15 days" when a check-in moved the interval, else "every 15 days".
+const gapTxt = (was, now) => was && was !== now ? `every ${was} → ${now} days` : `every ${now} days`;
+// The latest log entry where a check-in changed the interval.
+const lastShift = (p) => (p.log || []).slice().reverse().find((x) => x.every && x.was && x.was !== x.every);
 const smartHintOff = () => { try { return localStorage.getItem("ws-smart-hint") === "off"; } catch { return false; } };
 const fx = (f) => "× " + (Math.round(f * 100) / 100).toFixed(2).replace(/0$/, "");
+function shiftNote(p) {
+  const e = lastShift(p); if (!e) return "";
+  const what = e.t === "check" ? "found damp" : e.t === "repot" ? "repotted" : e.why === "dry" || (e.cues || []).some((c) => TOO_DRY.includes(c) || c === "dry") ? "found dry" : e.why === "damp" ? "found damp" : "watered";
+  return `<p class="small">Last change: ${esc(gapTxt(e.was, e.every))} on ${esc(short(e.d))} (${what}).</p>`;
+}
 function whySection(p) {
   const plan = smartPlan(p), row = (a, b, sub) => `<div class="kv"><span>${esc(a)}${sub ? `<small>${esc(sub)}</small>` : ""}</span><span>${esc(b)}</span></div>`;
   const sharpen = plan.missing.length ? `<p class="small">Add ${esc(plan.missing.join(", ").replace(/, ([^,]*)$/, " and $1"))} to sharpen this. <button class="btn small" data-act="edit-plant" data-id="${p.id}">Edit</button></p>` : "";
@@ -441,7 +450,7 @@ function whySection(p) {
     : row(G.label, `${plan.base} days`, plan.guessed ? "guessed from the species" : "starting point") + plan.parts.map((x) => row(x.label, fx(x.f), x.why)).join("")
       + (plan.anchors ? row(plan.like.length ? `Matched to ${plan.like.slice(0, 3).join(", ")}` : plan.kin ? `Fitted to ${plan.kin} trusted plant${plan.kin === 1 ? "" : "s"} of this kind` : `Fitted to your ${plan.anchors} trusted interval${plan.anchors === 1 ? "" : "s"}`, fx(plan.cal), plan.like.length ? "same kind, medium and pot size" : "how your home compares with the textbook") : "");
   return `<details class="more-d why"><summary>Why this date</summary><div class="group">${rows}${row("Your check-ins", fx(plan.tune), plan.tune > 1 ? "found damp, so waiting longer" : plan.tune < 1 ? "found dry, so coming sooner" : "no changes yet")}
-    <div class="kv"><strong>${plan.reservoir ? "Top up every" : "Check every"}</strong><strong>${plan.days} days</strong></div></div>${sharpen}
+    <div class="kv"><strong>${plan.reservoir ? "Top up every" : "Check every"}</strong><strong>${plan.days} days</strong></div></div>${shiftNote(p)}${sharpen}
     <div class="actions"><button class="btn small" data-act="sched-lock" data-id="${p.id}">Keep it at ${plan.days} days</button></div></details>`;
 }
 function smartSheet() {
@@ -553,9 +562,9 @@ async function saveWhy(id, at, why, off) {
     const plan = smartPlan(p), t = p.waterTune || 1, r = (plan.days - off) / plan.days;
     const n = clampTune(t * (why === "dry" ? Math.max(0.8, Math.min(0.9, r)) : Math.max(1.1, Math.min(1.3, r))));
     if (n !== t) {
-      upd.waterTune = n; e.every = clampDays(plan.raw * plan.cal * n);
+      upd.waterTune = n; e.every = clampDays(plan.raw * plan.cal * n); e.was = e.was || plan.days;
       e.prev = { ...(e.prev || {}) }; if (!("waterTune" in e.prev)) e.prev.waterTune = p.waterTune ?? null;
-      msg = `Got it. ${nm(p)} now every ${e.every} days.`;
+      msg = `Got it. ${nm(p)} now ${gapTxt(e.was, e.every)}.`;
     } else msg = `Got it. ${nm(p)} stays at every ${plan.days} days.`;
   } else if (teach) msg = `Noted. You set its ${p.waterEvery || 7}-day interval, so it stays.`;
   log[i] = e; upd.log = log;
@@ -570,7 +579,7 @@ async function undoEntry(id, at) {
   if (await write(() => plantRef(id).update(upd))) toast(`Undone: ${actLabel(e).toLowerCase()}, ${nm(p)}`);
 }
 function actLabel(e) {
-  const ev = e.every ? ` · now every ${e.every} days` : "";
+  const ev = e.every ? ` · now ${gapTxt(e.was, e.every)}` : "";
   if (e.t === "water") return (e.fed ? "Watered and fed" : "Watered") + (e.why ? `, ${offTxt(e.off || 0)} (${WHY_TXT[e.why] || e.why})` : "") + ev;
   if (e.t === "check") return "Still damp, checking later" + ev;
   if (e.t === "inspect") return e.note === "all clear" ? "Pest check" : "Check-in skipped";
@@ -1761,8 +1770,8 @@ document.addEventListener("click", async (ev) => {
       if (!p) return; const fed = !!t.dataset.fed; t.disabled = true;
       const upd = { lastWatered: today(), snoozeUntil: null };
       if (fed) upd.lastFed = today();
-      const off = offBy(p), { _every, ...lt } = learn(p, "water", S.cues[id] || []); Object.assign(upd, lt);
-      const at = await logAct(p, { t: "water", fed, ...foodOf(p, fed), cues: S.cues[id] || [], ...(_every ? { every: _every } : {}) }, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`);
+      const off = offBy(p), { _every, _was, ...lt } = learn(p, "water", S.cues[id] || []); Object.assign(upd, lt);
+      const at = await logAct(p, { t: "water", fed, ...foodOf(p, fed), cues: S.cues[id] || [], ...(_every ? { every: _every, was: _was } : {}) }, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now ${gapTxt(_was, _every)}` : ""}`);
       if (at) { const said = saidDry(S.cues[id]); delete S.cues[id]; if (off && !_every && !(off > 0 && said)) askWhy(p, at, off, `Watered ${nm(p)}`); }
       t.disabled = false; return;
     }
@@ -1782,13 +1791,13 @@ document.addEventListener("click", async (ev) => {
       }
       const lvl = Number(t.dataset.lvl), wait = waits[lvl - 1];
       const fromStep = !!$("#waterForm");
-      const { _every, ...lt } = learn(p, "damp", [], lvl);
+      const { _every, _was, ...lt } = learn(p, "damp", [], lvl);
       const cue = ["nearly dry", "damp", "wet"][lvl - 1];
-      if (await logAct(p, { t: "check", cues: ["damp", ...(cue !== "damp" ? [cue] : []), ...(S.cues[id] || [])], ...(_every ? { every: _every } : {}) }, { snoozeUntil: addDays(today(), wait), ...lt }, `Checking ${nm(p)} again ${wait === 1 ? "tomorrow" : `in ${wait} days`}${_every ? `. Next gap ${_every} days` : ""}`)) { delete S.cues[id]; if (fromStep) closeSheet(); }
+      if (await logAct(p, { t: "check", cues: ["damp", ...(cue !== "damp" ? [cue] : []), ...(S.cues[id] || [])], ...(_every ? { every: _every, was: _was } : {}) }, { snoozeUntil: addDays(today(), wait), ...lt }, `Checking ${nm(p)} again ${wait === 1 ? "tomorrow" : `in ${wait} days`}${_every ? `. Next gap ${_was && _was !== _every ? `${_was} → ` : ""}${_every} days` : ""}`)) { delete S.cues[id]; if (fromStep) closeSheet(); }
       return;
     }
     case "fed": return p && logAct(p, { t: "note", note: "fed", ...foodOf(p, true) }, { lastFed: today() }, `Fed ${nm(p)}`);
-    case "repot": { if (!p) return; const { _every, ...lt } = learn(p, "repot", []); return logAct(p, { t: "repot" }, { repotted: today(), ...lt }, "Repot logged."); }
+    case "repot": { if (!p) return; const { _every, _was, ...lt } = learn(p, "repot", []); return logAct(p, { t: "repot", ...(_every ? { every: _every, was: _was } : {}) }, { repotted: today(), ...lt }, `Repot logged.${_every ? ` Watering ${gapTxt(_was, _every)}.` : ""}`); }
     case "inspect-ok": return p && logAct(p, { t: "inspect", note: "all clear" }, { lastInspected: today(), inspectNext: null }, "Pest check logged");
     case "inspect-skip": return p && logAct(p, { t: "inspect", note: "skipped" }, { lastInspected: today(), inspectNext: null }, "Skipped. Next check-in in a month.");
     case "inspect-issue": {
@@ -1951,9 +1960,9 @@ document.addEventListener("submit", async (ev) => {
       const p = getPlant(f.dataset.id), note = String(new FormData(f).get("note") || "").trim(), fed = !!S.wq?.fed;
       if (!p) return;
       const upd = { lastWatered: today(), snoozeUntil: null }; if (fed) upd.lastFed = today();
-      const off = offBy(p), { _every, ...lt } = learn(p, "water", S.cues[p.id] || []); Object.assign(upd, lt);
-      const entry = { t: "water", fed, ...foodOf(p, fed), cues: S.cues[p.id] || [] }; if (note) entry.note = note; if (_every) entry.every = _every;
-      const at = await logAct(p, entry, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now every ${_every} days` : ""}`);
+      const off = offBy(p), { _every, _was, ...lt } = learn(p, "water", S.cues[p.id] || []); Object.assign(upd, lt);
+      const entry = { t: "water", fed, ...foodOf(p, fed), cues: S.cues[p.id] || [] }; if (note) entry.note = note; if (_every) { entry.every = _every; entry.was = _was; }
+      const at = await logAct(p, entry, upd, `Watered ${nm(p)}${fed ? " and fed" : ""}${_every ? `. Now ${gapTxt(_was, _every)}` : ""}`);
       if (at) { const said = saidDry(S.cues[p.id]); delete S.cues[p.id]; closeSheet(); if (off && !_every && !(off > 0 && said)) askWhy(p, at, off, `Watered ${nm(p)}`); }
     }
   } finally { btns.forEach((b) => { if (b.isConnected) b.disabled = false; }); }
